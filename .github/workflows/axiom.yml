@@ -1,0 +1,188 @@
+name: Axiom v0.10.0 verification
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustls:
+    name: rustls 0.24.0-dev.3 (Rust subject)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout consumer repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout rustls subject at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rustls/rustls
+          ref: 8f38b3d3af9c68af3edef58678f1d9086b597594
+          path: subject
+          persist-credentials: false
+
+      - name: Create rustls proposals document
+        run: |
+          set -euo pipefail
+          subject_commit="$(git -C subject rev-parse HEAD)"
+          test "$subject_commit" = "8f38b3d3af9c68af3edef58678f1d9086b597594"
+          mkdir -p .axiom-ci
+          python3 - "$subject_commit" <<'PY'
+          import json, sys
+          doc = {
+              "schema_version": 2,
+              "subject": {"repository": "rustls/rustls", "commit": sys.argv[1]},
+              "agent": {"id": "axiom-rustls-ci", "version": "0.1.0"},
+              "propositions": [
+                  {
+                      "id": "rustls-1",
+                      "target": "rustls::msgs::read_record_header",
+                      "logic": "axiom-ir-v1",
+                      "expression": "BIN(boEq,V(n:BV64),L(5))",
+                      "explanation": "v0.10.0 retry probe; claim-form is capability-only and the bundle lock declares rust_targets: []",
+                  }
+              ],
+          }
+          with open(".axiom-ci/rustls-proposals.json", "w", encoding="utf-8") as f:
+              json.dump(doc, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Run Axiom composite action (v0.10.0) on rustls
+        id: axiom
+        uses: Archright/Axiom_for_Github_Actions@2c8992cd730d0346be9889606a447ebd6c2c16c5f467a635b40ad3391da32951
+        continue-on-error: true
+        with:
+          axiom-release-tag: v0.10.0
+          proposals-path: .axiom-ci/rustls-proposals.json
+          subject-path: subject
+          subject-repository: rustls/rustls
+          artifact-name: axiom-diagnostic-rustls
+
+      - name: Report Axiom outputs (rustls)
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.axiom.outputs.exit-code }}
+          VERDICT: ${{ steps.axiom.outputs.verdict }}
+          REPORT_PATH: ${{ steps.axiom.outputs.report-path }}
+          CI_RESULT_PATH: ${{ steps.axiom.outputs.ci-result-path }}
+        run: |
+          set -euo pipefail
+          echo "exit-code=${EXIT_CODE:-<unset>} verdict=${VERDICT:-<unset>} report-path=${REPORT_PATH:-<unset>} ci-result-path=${CI_RESULT_PATH:-<unset>}"
+          diag="$RUNNER_TEMP/axiom-diagnostic"
+          if [ ! -f "$diag/diagnostic.json" ]; then
+            echo "diagnostic.json missing"
+            cat "$diag/adapter-error.txt" 2>/dev/null || true
+            exit 1
+          fi
+          jq -e '.result.contractMode == "ci-result"' "$diag/diagnostic.json" >/dev/null
+          jq -e '.subject.repository == "rustls/rustls"' "$diag/diagnostic.json" >/dev/null
+          jq -e '.subject.bindingMode == "execution-bound"' "$diag/diagnostic.json" >/dev/null
+          jq '{result, statePersisted, subject, release: {tag: .axiomRelease.tag, sourceCommit: .axiomRelease.sourceCommit, axSha256: .axiomRelease.axSha256}}' "$diag/diagnostic.json"
+          if [ -f "$diag/ax_prove.log" ]; then
+            echo "----- ax_prove.log (tail) -----"
+            tail -n 40 "$diag/ax_prove.log"
+          fi
+          if [ -f "$diag/adapter-error.txt" ]; then
+            echo "----- adapter-error.txt -----"
+            cat "$diag/adapter-error.txt"
+          fi
+          if [ "$(jq -r '.statePersisted' "$diag/diagnostic.json")" != "true" ]; then
+            echo "::warning::Axiom did not persist logs/ax_proof_state.json for this Rust run; the Action reports the run as accounting-broken (verdict UNKNOWN). This is the honest outcome of the v0.10.0 Rust lane through the Action, not a pass."
+          fi
+
+  nim-real-subject:
+    name: iftech/nim-libp2p real-subject control (Nim lane)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout consumer repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create SHA-1 subject checkout and proposals document
+        run: |
+          set -euo pipefail
+          subject_dir="$GITHUB_WORKSPACE/.axiom-ci/nim-subject"
+          mkdir -p "$subject_dir"
+          git -C "$subject_dir" init -q --object-format=sha1
+          git -C "$subject_dir" config user.name "axiom-ci-real-subject"
+          git -C "$subject_dir" config user.email "axiom-ci-real-subject@users.noreply.github.com"
+          git -C "$subject_dir" remote add origin https://github.com/iftech/nim-libp2p
+          git -C "$subject_dir" fetch -q --depth=1 origin 583f2c2e0bb005a82af40eed73d1dbb6ea798227
+          git -C "$subject_dir" checkout -q FETCH_HEAD
+          test "$(git -C "$subject_dir" rev-parse HEAD)" = "583f2c2e0bb005a82af40eed73d1dbb6ea798227"
+          mkdir -p .axiom-ci
+          python3 - <<'PY'
+          import json
+          doc = {
+              "schema_version": 2,
+              "subject": {
+                  "repository": "iftech/nim-libp2p",
+                  "commit": "583f2c2e0bb005a82af40eed73d1dbb6ea798227",
+              },
+              "agent": {"id": "axiom-ci-real-subject", "version": "0.1.0"},
+              "propositions": [
+                  {
+                      "id": "tw-1",
+                      "specId": "SPEC-LIBP2P-TICKET-WAIT",
+                      "target": "libp2p/protocols/kademlia/protobuf.nim::toBytes",
+                      "source_location": {
+                          "file": "libp2p/protocols/kademlia/protobuf.nim",
+                          "line": 186,
+                      },
+                      "explanation": "ticket wait signing input preserves semantic wait values",
+                  }
+              ],
+          }
+          with open(".axiom-ci/nim-proposals.json", "w", encoding="utf-8") as f:
+              json.dump(doc, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Run Axiom composite action (v0.10.0) on the real subject
+        id: axiom
+        uses: Archright/Axiom_for_Github_Actions@2c8992cd730d0346be9889606a447ebd6c2c16c5f467a635b40ad3391da32951
+        continue-on-error: true
+        with:
+          axiom-release-tag: v0.10.0
+          proposals-path: .axiom-ci/nim-proposals.json
+          subject-path: .axiom-ci/nim-subject
+          subject-repository: iftech/nim-libp2p
+          artifact-name: axiom-diagnostic-nim
+
+      - name: Report Axiom outputs (nim real subject)
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.axiom.outputs.exit-code }}
+          VERDICT: ${{ steps.axiom.outputs.verdict }}
+          REPORT_PATH: ${{ steps.axiom.outputs.report-path }}
+          CI_RESULT_PATH: ${{ steps.axiom.outputs.ci-result-path }}
+        run: |
+          set -euo pipefail
+          echo "exit-code=${EXIT_CODE:-<unset>} verdict=${VERDICT:-<unset>} report-path=${REPORT_PATH:-<unset>} ci-result-path=${CI_RESULT_PATH:-<unset>}"
+          diag="$RUNNER_TEMP/axiom-diagnostic"
+          if [ ! -f "$diag/diagnostic.json" ]; then
+            echo "diagnostic.json missing"
+            cat "$diag/adapter-error.txt" 2>/dev/null || true
+            exit 1
+          fi
+          jq '{result, statePersisted, subject, release: {tag: .axiomRelease.tag, sourceCommit: .axiomRelease.sourceCommit, axSha256: .axiomRelease.axSha256}}' "$diag/diagnostic.json"
+          test "$EXIT_CODE" = "1"
+          test "$VERDICT" = "FAIL"
+          test -n "$CI_RESULT_PATH"
+          jq -e '.schemaVersion == "axiom.ci-result.v1"' "$CI_RESULT_PATH" >/dev/null
+          jq -e '.runOutcome.verdict == "FAIL"' "$CI_RESULT_PATH" >/dev/null
+          jq -e '.runOutcome.gateVerdict == "FAIL"' "$CI_RESULT_PATH" >/dev/null
+          jq -e '.subject.bindingMode == "execution-bound"' "$CI_RESULT_PATH" >/dev/null
+          jq -e '.subjectStatus.matchesCurrent == true' "$CI_RESULT_PATH" >/dev/null
+          jq -e '.display.propositions[0].capability.status == "CAPABLE"' "$CI_RESULT_PATH" >/dev/null
+          jq -e '.display.propositions[0].verification.attempted == true' "$CI_RESULT_PATH" >/dev/null
+          jq '{runOutcome, subjectStatus, propositions: .display.propositions}' "$CI_RESULT_PATH"
